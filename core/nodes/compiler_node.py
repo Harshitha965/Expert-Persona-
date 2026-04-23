@@ -45,11 +45,11 @@ def compiler_node(
     """
     logger.info(f"[CompilerNode] Compiling manifest for expert: {state['expert_id']}")
 
-    findings = state.get("journalist_findings", {})
+    findings = state.get("processed_findings", {})
     documents = state.get("documents", [])
 
     if not findings:
-        return {**state, "error": "CompilerNode: No journalist findings to compile."}
+        return {**state, "error": "CompilerNode: No processed findings available."}
 
     # ── Build Identity ────────────────────────────────────────────────────────
     # The identity fields come from the extraction context the adapter provides.

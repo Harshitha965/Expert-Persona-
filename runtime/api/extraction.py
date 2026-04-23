@@ -12,12 +12,14 @@ import os
 import json
 import logging
 import uuid
-from typing import Optional
+import shutil
+from typing import Optional, List
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel
 
 from core.graph import build_extraction_graph, create_initial_state
+from langgraph.checkpoint.memory import MemorySaver
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/extract", tags=["Extraction"])
@@ -73,6 +75,30 @@ class ExtractionJob(BaseModel):
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
+@router.post("/{expert_id}/upload")
+async def upload_expert_documents(
+    expert_id: str,
+    folder: str = Form(...), # "knowledge_hub" or "master_cases"
+    files: List[UploadFile] = File(...)
+):
+    """Upload documents to the expert's data directory."""
+    if folder not in ["knowledge_hub", "master_cases"]:
+        raise HTTPException(status_code=400, detail="Invalid folder type. Must be knowledge_hub or master_cases")
+
+    target_dir = os.path.join("data", expert_id, folder)
+    os.makedirs(target_dir, exist_ok=True)
+
+    uploaded_files = []
+    for file in files:
+        file_path = os.path.join(target_dir, file.filename)
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        uploaded_files.append(file.filename)
+
+    logger.info(f"[ExtractionAPI] Uploaded {len(uploaded_files)} files to {expert_id}/{folder}")
+    return {"message": "Success", "files": uploaded_files}
+
+
 @router.post("/start", response_model=ExtractionJob)
 async def start_extraction(
     request: ExtractionRequest,
@@ -92,10 +118,11 @@ async def start_extraction(
         "current_node": None,
         "error": None,
         "final_manifest": None,
+        "final_prompt": None,
         "compilation_issues": [],
     }
 
-    _save_jobs(_jobs)
+    _save_jobs(jobs)
 
     background_tasks.add_task(
         _run_extraction,
@@ -149,9 +176,68 @@ async def get_manifest(job_id: str):
 
     return {
         "manifest": json.loads(job["final_manifest"]),
+        "prompt": job.get("final_prompt"),
         "compilation_issues": job.get("compilation_issues", []),
         "shadow_approved": False,
     }
+
+
+class ExpertAnswer(BaseModel):
+    question_index: int
+    answer: str
+    confidence: str
+    is_outside_scope: Optional[bool] = False
+
+class AnswersRequest(BaseModel):
+    answers: List[ExpertAnswer]
+
+
+@router.get("/{job_id}/questions")
+async def get_questions(job_id: str):
+    """Retrieve the generated questions for the expert to answer."""
+    jobs = get_all_jobs()
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    if job["status"] != "awaiting_answers":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Questions not ready. Current status: {job['status']}"
+        )
+    
+    # In a real database, we'd retrieve the state from Postgres checkpointer.
+    # Here we are relying on the background task saving it to the job object.
+    return {
+        "questions": job.get("generated_questions", [])
+    }
+
+
+@router.post("/{job_id}/answers")
+async def submit_answers(job_id: str, request: AnswersRequest, background_tasks: BackgroundTasks):
+    """Submit manual answers and resume the extraction pipeline."""
+    jobs = get_all_jobs()
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    if job["status"] != "awaiting_answers":
+        raise HTTPException(status_code=400, detail="Job is not waiting for answers.")
+
+    job["status"] = "processing_answers"
+    job["expert_answers"] = [a.model_dump() for a in request.answers]
+    _save_jobs(jobs)
+
+    background_tasks.add_task(
+        _resume_extraction,
+        job_id=job_id
+    )
+
+    return {"status": "processing_answers"}
+
+# Shared memory checkpointer for the demo
+memory = MemorySaver()
+
 
 
 # ── Background Task ───────────────────────────────────────────────────────────
@@ -178,13 +264,19 @@ async def _run_extraction(job_id: str, request: ExtractionRequest):
         # Serialise documents for LangGraph state
         doc_dicts = [doc.to_dict() for doc in documents]
 
-        # Build the extraction graph
+        # Build the extraction graph using the shared memory checkpointer
         adapter = get_adapter()
+        # In this demo we pass the memory checkpointer to the graph builder, but here we just re-compile
+        # Actually graph.py compiles its own memory checkpointer. For API resume to work with memory,
+        # we need to share the graph instance.
+        from core.graph import build_extraction_graph
         graph = build_extraction_graph(
             llm_ingestion=get_llm_ingestion(),
             llm_journalist=get_llm_journalist(),
             adapter=adapter,
         )
+        # We override the checkpointer with our shared API one
+        graph.checkpointer = memory
 
         # Create initial state
         initial_state = create_initial_state(
@@ -197,25 +289,87 @@ async def _run_extraction(job_id: str, request: ExtractionRequest):
             },
         )
 
-        # Run the pipeline
-        _jobs[job_id]["current_node"] = "ingestion"
-        final_state = graph.invoke(initial_state)
+        config = {"configurable": {"thread_id": job_id}}
 
-        if final_state.get("error"):
-            raise ValueError(final_state["error"])
+        # Run the pipeline until interrupt
+        jobs[job_id]["current_node"] = "ingestion"
+        for event in graph.stream(initial_state, config=config):
+            pass
 
+        state = graph.get_state(config)
+        
+        if state.values.get("error"):
+            raise ValueError(state.values["error"])
+
+        if state.next:
+            # We hit the interrupt
+            jobs[job_id]["status"] = "awaiting_answers"
+            jobs[job_id]["current_node"] = "awaiting_answers"
+            jobs[job_id]["generated_questions"] = state.values.get("generated_questions", [])
+            _save_jobs(jobs)
+            logger.info(f"[Job:{job_id}] Pipeline paused. Awaiting answers.")
+            return
+
+        # It completed without interrupting (shouldn't happen unless error)
         jobs[job_id]["status"] = "complete"
-        jobs[job_id]["current_node"] = None
-        jobs[job_id]["final_manifest"] = final_state["final_manifest"]
-        jobs[job_id]["compilation_issues"] = final_state.get("compilation_issues", [])
+        jobs[job_id]["final_manifest"] = state.values["final_manifest"]
+        jobs[job_id]["final_prompt"] = state.values.get("final_prompt")
         
         _save_jobs(jobs)
 
-        logger.info(f"[Job:{job_id}] Extraction complete for expert: {request.expert_id}")
-
     except Exception as e:
         logger.error(f"[Job:{job_id}] Extraction failed: {e}")
-        _jobs[job_id]["status"] = "failed"
-        _jobs[job_id]["error"] = str(e)
-        _jobs[job_id]["current_node"] = None
-        _save_jobs(_jobs)
+        jobs[job_id]["status"] = "failed"
+        jobs[job_id]["error"] = str(e)
+        jobs[job_id]["current_node"] = None
+        _save_jobs(jobs)
+
+async def _resume_extraction(job_id: str):
+    """Resumes the graph after expert answers are provided."""
+    from runtime.main import get_adapter, get_llm_ingestion, get_llm_journalist
+
+    jobs = get_all_jobs()
+    answers = jobs[job_id].get("expert_answers", [])
+
+    try:
+        adapter = get_adapter()
+        from core.graph import build_extraction_graph
+        graph = build_extraction_graph(
+            llm_ingestion=get_llm_ingestion(),
+            llm_journalist=get_llm_journalist(),
+            adapter=adapter,
+        )
+        graph.checkpointer = memory
+
+        config = {"configurable": {"thread_id": job_id}}
+        
+        # Update the state with the answers
+        graph.update_state(config, {"expert_answers": answers})
+
+        jobs[job_id]["current_node"] = "answer_processor"
+        _save_jobs(jobs)
+
+        # Resume
+        for event in graph.stream(None, config=config):
+            pass
+
+        state = graph.get_state(config)
+
+        if state.values.get("error"):
+            raise ValueError(state.values["error"])
+
+        jobs[job_id]["status"] = "complete"
+        jobs[job_id]["current_node"] = None
+        jobs[job_id]["final_manifest"] = state.values.get("final_manifest")
+        jobs[job_id]["final_prompt"] = state.values.get("final_prompt")
+        jobs[job_id]["compilation_issues"] = state.values.get("compilation_issues", [])
+        
+        _save_jobs(jobs)
+        logger.info(f"[Job:{job_id}] Extraction resumed and completed.")
+
+    except Exception as e:
+        logger.error(f"[Job:{job_id}] Resume failed: {e}")
+        jobs[job_id]["status"] = "failed"
+        jobs[job_id]["error"] = str(e)
+        jobs[job_id]["current_node"] = None
+        _save_jobs(jobs)

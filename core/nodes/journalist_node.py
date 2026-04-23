@@ -11,7 +11,7 @@ then answers them using the document corpus as ground truth. This surfaces
 the WHY behind the WHAT — the implicit knowledge that raw document scanning misses.
 
 Input:  ExtractionState with behavioral_hypotheses[] populated
-Output: ExtractionState with journalist_findings{} fully populated
+Output: ExtractionState with generated_questions[] populated
 
 Rule: This node must never import from adapters/ or runtime/
 """
@@ -63,51 +63,6 @@ Output ONLY valid JSON:
 }}"""
 
 
-ANSWER_SYNTHESIS_PROMPT = """You are synthesizing an expert's responses based on their documented work.
-
-You have access to this expert's full document corpus. For each question, answer AS IF you are the expert,
-drawing ONLY from evidence in their documents. Do not invent knowledge not evidenced in the documents.
-
-If a question asks about something NOT covered in the documents, explicitly state:
-"OUTSIDE SCOPE: I would defer this to [relevant person/resource]"
-
-Domain rules for this expert:
-{domain_rules}
-
-Documents (expert's knowledge corpus):
-{corpus}
-
-Questions to answer:
-{questions}
-
-Output ONLY valid JSON:
-{{
-    "answered_questions": [
-        {{
-            "question": "The question asked",
-            "answer": "The expert's answer grounded in documents",
-            "confidence": "high | medium | low",
-            "evidence_source": "Which document/section supports this",
-            "is_outside_scope": false
-        }}
-    ],
-    "confirmed_heuristics": [
-        {{
-            "trigger": "When situation X occurs...",
-            "decision": "The expert typically does Y...",
-            "reasoning": "Because of Z (cite evidence)"
-        }}
-    ],
-    "confirmed_drop_zones": [
-        "Specific topic/scenario the expert deferred or couldn't answer"
-    ],
-    "communication_style": {{
-        "tone": ["list", "of", "tone", "descriptors"],
-        "verbosity": "concise | detailed | adaptive",
-        "preferred_framing": "How the expert typically frames their responses"
-    }}
-}}"""
-
 
 def journalist_node(
     state: ExtractionState,
@@ -123,91 +78,14 @@ def journalist_node(
 
     hypotheses = state.get("behavioral_hypotheses", [])
     documents = state.get("documents", [])
-    existing_findings = state.get("journalist_findings", {})
-
-    if not hypotheses:
-        return {**state, "error": "JournalistNode: No hypotheses to work from."}
-
-    # Rebuild corpus for answering questions
-    corpus = "\n\n".join([
-        f"[{doc.get('source', 'unknown')}]\n{doc.get('content', '')}"
-        for doc in documents
-    ])
-
-    # ── ROUND 1: Generate scenario questions ─────────────────────────────────
-    logger.info(f"[JournalistNode] Generating scenario questions from "
-                f"{len(hypotheses)} hypotheses")
-
-    hypotheses_text = "\n".join(f"- {h}" for h in hypotheses)
-
-    try:
-        question_response = llm.chat(
-            messages=[
-                {
-                    "role": "system",
-                    "content": QUESTION_GENERATION_PROMPT.format(
-                        domain_context=adapter.get_extraction_context(),
-                        hypotheses=hypotheses_text,
-                    ),
-                },
-                {"role": "user", "content": "Generate the interview questions."},
-            ],
-            temperature=0.4,
-            max_tokens=3000,
-        )
-        questions_data = json.loads(question_response)
-
-    except (json.JSONDecodeError, Exception) as e:
-        logger.error(f"[JournalistNode] Question generation failed: {e}")
-        return {**state, "error": f"JournalistNode question generation error: {str(e)}"}
-
-    # ── ROUND 2: Answer the questions from document evidence ──────────────────
     all_questions = (
         questions_data.get("validation_questions", []) +
         questions_data.get("boundary_questions", [])
     )
 
-    logger.info(f"[JournalistNode] Synthesising answers for "
-                f"{len(all_questions)} questions")
-
-    try:
-        answer_response = llm.chat(
-            messages=[
-                {
-                    "role": "system",
-                    "content": ANSWER_SYNTHESIS_PROMPT.format(
-                        domain_rules=adapter.get_immutable_rules(),
-                        corpus=corpus[:12000],  # Respect context window limits
-                        questions=json.dumps(all_questions, indent=2),
-                    ),
-                },
-                {"role": "user", "content": "Synthesise answers from the expert's documents."},
-            ],
-            temperature=0.3,
-            max_tokens=4096,
-        )
-        synthesis = json.loads(answer_response)
-
-    except (json.JSONDecodeError, Exception) as e:
-        logger.error(f"[JournalistNode] Answer synthesis failed: {e}")
-        return {**state, "error": f"JournalistNode answer synthesis error: {str(e)}"}
-
-    # Merge preliminary drop zones from ingestion with journalist-confirmed ones
-    preliminary_drops = existing_findings.get("preliminary_drop_zones", [])
-    confirmed_drops = synthesis.get("confirmed_drop_zones", [])
-    all_drop_zones = list(set(preliminary_drops + confirmed_drops))
-
-    journalist_findings = {
-        "confirmed_heuristics": synthesis.get("confirmed_heuristics", []),
-        "confirmed_drop_zones": all_drop_zones,
-        "communication_style": synthesis.get("communication_style", {}),
-        "answered_questions": synthesis.get("answered_questions", []),
-    }
-
     logger.info(
-        f"[JournalistNode] Complete. "
-        f"Heuristics: {len(journalist_findings['confirmed_heuristics'])}, "
-        f"Drop zones: {len(all_drop_zones)}"
+        f"[JournalistNode] Complete. Generated "
+        f"{len(all_questions)} scenario questions."
     )
 
-    return {**state, "journalist_findings": journalist_findings}
+    return {**state, "generated_questions": all_questions}

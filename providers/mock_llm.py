@@ -74,18 +74,9 @@ class MockLLMProvider(BaseLLMProvider):
                 ]
             })
 
-        # 3. Journalist Answers Mock (Synthesis)
-        if "synthesizing an expert's responses" in system_prompt.lower():
+        # 3. Answer Processor Mock (Step 6a)
+        if "analyzing an expert's manual answers" in system_prompt.lower() or "extract structured behavioral patterns" in system_prompt.lower():
             return json.dumps({
-                "answered_questions": [
-                    {
-                        "question": "A new sale is coming...",
-                        "answer": "I'd block the NoSQL switch. We don't have time to learn a new DB paradigm under pressure. Use Redis to buffer the load instead.",
-                        "confidence": "high",
-                        "evidence_source": "scaling_ecommerce.md",
-                        "is_outside_scope": False
-                    }
-                ],
                 "confirmed_heuristics": [
                     {
                         "trigger": "When a performance bottleneck exists in a legacy DB during a time-sensitive period",

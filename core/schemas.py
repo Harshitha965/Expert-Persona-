@@ -98,7 +98,10 @@ class ExtractionState(TypedDict):
     domain: str
     documents: List[dict]               # Serialized Document objects from the reader
     behavioral_hypotheses: List[str]    # Output of IngestionNode
-    journalist_findings: dict           # Output of JournalistNode
+    generated_questions: List[dict]     # Output of JournalistNode
+    expert_answers: List[dict]          # Input from Frontend (Expert manual answers)
+    processed_findings: dict            # Output of AnswerProcessorNode
     final_manifest: Optional[dict]      # Output of CompilerNode (serialized Manifest)
+    final_prompt: Optional[str]         # Output of Renderer
     error: Optional[str]                # Set if any node fails
     identity_override: dict             # Optional name/role sent in the request

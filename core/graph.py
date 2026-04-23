@@ -20,7 +20,10 @@ from langgraph.graph import StateGraph, END
 from core.schemas import ExtractionState
 from core.nodes.ingestion_node import ingestion_node
 from core.nodes.journalist_node import journalist_node
+from core.nodes.answer_processor_node import answer_processor_node
 from core.nodes.compiler_node import compiler_node
+from core.renderer import renderer_node
+from langgraph.checkpoint.memory import MemorySaver
 
 if TYPE_CHECKING:
     from core.providers.base_llm import BaseLLMProvider
@@ -60,14 +63,18 @@ def build_extraction_graph(
     # This keeps node functions pure (no global state)
     bound_ingestion = partial(ingestion_node, llm=llm_ingestion, adapter=adapter)
     bound_journalist = partial(journalist_node, llm=llm_journalist, adapter=adapter)
+    bound_answer_processor = partial(answer_processor_node, llm=llm_journalist, adapter=adapter)
     bound_compiler = partial(compiler_node, adapter=adapter)
+    bound_renderer = partial(renderer_node, adapter=adapter)
 
     # ── Build the graph ───────────────────────────────────────────────────────
     graph = StateGraph(ExtractionState)
 
     graph.add_node("ingestion", bound_ingestion)
     graph.add_node("journalist", bound_journalist)
+    graph.add_node("answer_processor", bound_answer_processor)
     graph.add_node("compiler", bound_compiler)
+    graph.add_node("renderer", bound_renderer)
 
     # Entry point
     graph.set_entry_point("ingestion")
@@ -82,9 +89,19 @@ def build_extraction_graph(
         },
     )
 
-    # After journalist: check for errors, then continue to compiler
+    # After journalist: check for errors, then continue to answer_processor
     graph.add_conditional_edges(
         "journalist",
+        _should_continue,
+        {
+            "continue": "answer_processor",
+            "end_with_error": END,
+        },
+    )
+
+    # After answer_processor: check for errors, then continue to compiler
+    graph.add_conditional_edges(
+        "answer_processor",
         _should_continue,
         {
             "continue": "compiler",
@@ -92,13 +109,24 @@ def build_extraction_graph(
         },
     )
 
-    # After compiler: always end (success or error)
-    graph.add_edge("compiler", END)
+    # After compiler: check for errors, then continue to renderer
+    graph.add_conditional_edges(
+        "compiler",
+        _should_continue,
+        {
+            "continue": "renderer",
+            "end_with_error": END,
+        },
+    )
+
+    # After renderer: always end (success or error)
+    graph.add_edge("renderer", END)
 
     logger.info("[Graph] Extraction pipeline compiled: "
-                "ingestion → journalist → compiler")
+                "ingestion → journalist → [PAUSE] → answer_processor → compiler → renderer")
 
-    return graph.compile()
+    memory = MemorySaver()
+    return graph.compile(checkpointer=memory, interrupt_before=["answer_processor"])
 
 
 def create_initial_state(
@@ -121,8 +149,11 @@ def create_initial_state(
         domain=domain,
         documents=documents,
         behavioral_hypotheses=[],
-        journalist_findings={},
+        generated_questions=[],
+        expert_answers=[],
+        processed_findings={},
         final_manifest=None,
+        final_prompt=None,
         error=None,
         identity_override=identity_override or {},
     )
